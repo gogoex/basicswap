@@ -477,7 +477,7 @@ function getRateInferred(event) {
 
 const SwapTypeManager = {
     coins_without_segwit: ['11', '12'],
-    secret_hash_blsct_only_coins: ['14'],
+    nav_coin: '14',
 
     setSwapTypeEnabled: (coinFrom, coinTo, swapTypeElement) => {
         if (!swapTypeElement) return;
@@ -494,8 +494,10 @@ const SwapTypeManager = {
             swapTypeElement.value = 'seller_first';
             makeHidden = true;
             swapTypeElement.classList.add('select-disabled');
-        } else if (SwapTypeManager.secret_hash_blsct_only_coins.includes(coinFrom) ||
-                  SwapTypeManager.secret_hash_blsct_only_coins.includes(coinTo)) {
+        } else if ((coinFrom === SwapTypeManager.nav_coin &&
+                    SwapTypeManager.coins_without_segwit.includes(coinTo)) ||
+                   (coinTo === SwapTypeManager.nav_coin &&
+                    SwapTypeManager.coins_without_segwit.includes(coinFrom))) {
             swapTypeElement.disabled = true;
             swapTypeElement.value = 'secret_hash_blsct';
             makeHidden = true;
