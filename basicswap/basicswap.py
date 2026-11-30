@@ -4403,7 +4403,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
         coin_from_has_csv = self.coin_clients[coin_from]["use_csv"]
         coin_to_has_csv = self.coin_clients[coin_to]["use_csv"]
 
-        if coin_from == Coins.NAV or coin_to == Coins.NAV:
+        if swap_type == SwapTypes.SECRET_HASH_BLSCT:
             # NAV locks are absolute CLTV only (see NAVInterface.getLockValue);
             # CSV/sequence locks are not supported.
             ensure(

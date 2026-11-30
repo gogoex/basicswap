@@ -9,6 +9,7 @@ from basicswap.interface.btc.btc import (
     BTCInterface,
 )
 from basicswap.interface.base import Curves
+from basicswap.interface.nav.bech32_mod import encode_dpk
 from basicswap.chainparams import Coins
 from basicswap.db import Concepts, SwapTx
 from typing import Optional, Any, TypedDict
@@ -28,6 +29,7 @@ from basicswap.util.crypto import sha256
 from coincurve.keys import PrivateKey
 from coincurve.bls12_381 import (
     GROUP_ORDER_INT as BLS_GROUP_ORDER,
+    INFINITY as BLS_INFINITY,
     bls12_381_add,
     bls12_381_get_pubkey,
     bls12_381_scalar_add,
@@ -41,6 +43,9 @@ from coincurve.dleag_bls import (
 )
 import datetime as dt
 import basicswap.protocols.atomic_swap_1 as atomic_swap_1
+
+BLS_INFINITY_HEX = BLS_INFINITY.hex()
+BLSCT_MIN_FEE_RATE = 125_000  # navoshi per kB
 
 
 class PrevOutInfo(TypedDict):
@@ -65,6 +70,20 @@ class NAVInterface(BTCInterface):
     @staticmethod
     def nbK() -> int:  # No. of bytes requires to encode a public key
         return 48
+
+    @staticmethod
+    def depth_spendable() -> int:
+        return 1
+
+    @staticmethod
+    def est_lock_tx_vsize() -> int:
+        # 1-in lock tx (lock, change and fee outputs) measured on blsctregtest: 2409
+        return 2409
+
+    @staticmethod
+    def xmr_swap_b_lock_spend_tx_vsize() -> int:
+        # 1-in/1-out BLSCT spend measured on blsctregtest: 1314
+        return 1336
 
     def acceptNavInitiate(
         self, bid_id, bid, offer, script, secret_hash, lock_value, bid_date, cursor
@@ -636,6 +655,10 @@ class NAVInterface(BTCInterface):
             return False
         return self.handleSwapParticipating(bid_id, bid, coin_from, Coins.NAV)
 
+    def encodeSharedAddress(self, Kbv: bytes, Kbs: bytes) -> str:
+        # nav1 address of the external destination (view point, spend point)
+        return encode_dpk(self.chainparams_network()["blsct_hrp"], Kbv, Kbs)
+
     def extractHTLCLockVal(self, script: bytes, is_nav: bool) -> int:
         if is_nav:
             push_size = script[90]
@@ -644,6 +667,65 @@ class NAVInterface(BTCInterface):
             push_size = script[64]
             locktime_bytes = script[65 : 65 + push_size]
         return int.from_bytes(locktime_bytes, byteorder="little")
+
+    def _findBLockOutput(self, kbv: bytes, Kbs: bytes, restore_height: int):
+        # naviod can't watch an external (view, spend) destination yet, so scan
+        # blocks; scan progress and the found output are kept per lock
+        scans = self.__dict__.setdefault("_b_lock_scans", {})
+        scan = scans.setdefault(
+            (kbv, Kbs), {"next_height": restore_height, "found": None}
+        )
+        found = scan["found"]
+        if found is not None and (
+            found["height"] > self.getChainHeight()
+            or self.rpc("getblockhash", [found["height"]]) != found["block_hash"]
+        ):
+            self._log.warning(
+                f"Coin B lock {found['txid']} block reorganised, rescanning"
+            )
+            scan["next_height"] = max(restore_height, found["height"] - 1)
+            found = scan["found"] = None
+        if found is None:
+            tip = self.getChainHeight()
+            for height in range(max(restore_height, scan["next_height"]), tip + 1):
+                found = self._findBLockOutputInBlock(kbv, Kbs, height)
+                if found is not None:
+                    scan["found"] = found
+                    break
+            else:
+                scan["next_height"] = tip  # rescan the tip, it may be replaced
+        return found
+
+    def _findBLockOutputInBlock(self, kbv: bytes, Kbs: bytes, height: int):
+        # The lock is an output whose one-time key is Kbs + H(kbv·R)·G1, R being
+        # its ephemeral key; the view tag filters before the key is compared
+        block_hash = self.rpc("getblockhash", [height])
+        block = self.rpc("getblock", [block_hash, 1])  # verbosity 2 crashes naviod
+        for txid in block["tx"]:
+            tx = self.rpc("getrawtransaction", [txid, True, block_hash])
+            for out in tx["vout"]:
+                ephemeral_key = out.get("ephemeralKey", "")
+                if ephemeral_key in ("", BLS_INFINITY_HEX):  # fee and data outputs
+                    continue
+                d = self.rpc("deriveblsctonetimekey", [kbv.hex(), ephemeral_key])
+                if d["view_tag"] != out.get("viewTag"):
+                    continue
+                tweak_point = bytes.fromhex(d["tweak_point"])
+                if bls12_381_add(Kbs, tweak_point).hex() != out["spendingKey"]:
+                    continue
+                rec = self.rpc_wallet(
+                    "getblsctrecoverydatawithnonce", [out["hash"], d["nonce"]]
+                )
+                return {
+                    "txid": out["hash"],  # the outid
+                    "amount": rec["outputs"][0]["amount_navoshi"],
+                    "height": height,
+                    "index": out["n"],
+                    "block_hash": block_hash,
+                    "ephemeral_key": ephemeral_key,
+                    "gamma": rec["outputs"][0]["gamma"],
+                }
+        return None
 
     def findConfirmedTxnByHash(self, outid: str):
         # outid comes from getTxid, BLSCT txids change when the node aggregates txns
@@ -659,6 +741,42 @@ class NAVInterface(BTCInterface):
             return None
         height: int = self.getChainHeight() - confirmations + 1
         return {"txid": outid, "amount": 0, "height": height}
+
+    def findTxB(
+        self,
+        kbv,
+        Kbs,
+        cb_swap_value,
+        cb_block_confirmed,
+        restore_height,
+        bid_sender,
+        check_amount: bool = True,
+    ):
+        found = self._findBLockOutput(kbv, Kbs, restore_height)
+        if found is None:
+            return None
+        if check_amount and found["amount"] != cb_swap_value:
+            self._log.warning(
+                f"Incorrect amount detected for coin b lock txn: {found['txid']}"
+            )
+            return -1
+        return {k: found[k] for k in ("txid", "amount", "height", "index")}
+
+    def fundBLockTx(
+        self,
+        Kbs: bytes,
+        output_amount: int,
+        feerate: int,
+        bid_id: bytes = None,
+        cursor=None,
+    ) -> tuple[bytes, int] | None:
+        # The wallet funds and sends the lock in one call, in publishBLockTx
+        return None
+
+    def fundBLockTxs(
+        self, locks, feerate: int, bid_id: bytes = None, cursor=None
+    ) -> bytes | None:
+        return None
 
     # Workaround: naviod crashes with getblock verbosity=2 (MoneyRange assertion). Remove once naviod fixes.
     def getBlockWithTxns(self, block_hash: str):
@@ -846,6 +964,12 @@ class NAVInterface(BTCInterface):
 
     def getSeedHash(self, seed: bytes) -> bytes:
         return seed
+
+    def getSpendableBalance(self) -> int:
+        return self.make_int(self.getWalletInfo()["balance"])
+
+    def getSpendableOutputs(self):
+        return None
 
     def getTxid(self, tx) -> bytes:
         # BLSCT txids change when the node aggregates txns, so a txn is identified
@@ -1202,6 +1326,10 @@ class NAVInterface(BTCInterface):
     def _listBlsctUnspent(self) -> list:
         return self.rpc_wallet("listblsctunspent", [0])
 
+    def max_batched_lock_outputs(self) -> int:
+        # One lock per tx until a multi-output BLSCT send is implemented
+        return 1
+
     def processNavHtlcPreimage(self, msg) -> None:
         msg_bytes = self._sc.getSmsgMsgBytes(msg)
         ensure(
@@ -1253,6 +1381,22 @@ class NAVInterface(BTCInterface):
         privkey = PrivateKey(key)
         return bls_dleag_prove(privkey)
 
+    def publishBLockTx(
+        self,
+        kbv: bytes,
+        Kbs: bytes,
+        output_amount: int,
+        feerate: int,
+        unlock_time: int = 0,
+    ) -> bytes:
+        Kbv = self.getPubkey(kbv)
+        lock_addr = self.encodeSharedAddress(Kbv, Kbs)
+        # Returns the outid of the lock output, which survives BLSCT aggregation
+        outid = self.rpc_wallet(
+            "sendtoblsctaddress", [lock_addr, self.format_amount(output_amount)]
+        )
+        return bytes.fromhex(outid)
+
     def publishPtx(self, bid_id, bid, txn) -> None:
         txid = self.publishTx(bytes.fromhex(txn))
         self._sc.log.debug(
@@ -1293,6 +1437,52 @@ class NAVInterface(BTCInterface):
     def signBlsct(self, txn):
         signed_txn = self.rpc("signblsctrawtransaction", [txn])
         return signed_txn
+
+    def spendBLockTx(
+        self,
+        chain_b_lock_txid: bytes,
+        address_to: str,
+        kbv: bytes,
+        kbs: bytes,
+        cb_swap_value: int,
+        b_fee: int,
+        restore_height: int,
+        spend_actual_balance: bool = False,
+        lock_tx_vout=None,
+    ) -> bytes:
+        lock = self._findBLockOutput(kbv, self.getPubkey(kbs), restore_height)
+        if lock is None or lock["txid"] != chain_b_lock_txid.hex():
+            raise TemporaryError("Spendable output not found")
+        if self.rpc("gettxout", [lock["txid"], False]) is None:
+            # Spent, or not confirmed yet
+            raise TemporaryError("Spendable output not found")
+        lock_value: int = lock["amount"]
+        if spend_actual_balance and lock_value != cb_swap_value:
+            self._log.warning(
+                f"Spending actual balance {lock_value}, not swap value {cb_swap_value}."
+            )
+            cb_swap_value = lock_value
+
+        # Below the consensus minimum, fundblsctrawtransaction pays the rest
+        # from wallet inputs
+        vsize = self.xmr_swap_b_lock_spend_tx_vsize()
+        fee = max(b_fee, BLSCT_MIN_FEE_RATE) * vsize // 1000
+        one_time_key = self.rpc(
+            "deriveblsctonetimekey", [kbv.hex(), lock["ephemeral_key"], kbs.hex()]
+        )["one_time_key"]
+        txn_input = {
+            "outid": lock["txid"],
+            "value": lock_value,
+            "gamma": lock["gamma"],
+            "spending_key": one_time_key,
+        }
+        txn_output = {"address": address_to, "amount": cb_swap_value - fee}
+        txn = self.rpc("createblsctrawtransaction", [[txn_input], [txn_output]])
+        txn = self.rpc_wallet("fundblsctrawtransaction", [txn, None, False, fee])
+        txn = self.signBlsct(txn)
+        outid = self.getTxid(txn)
+        self.publishTx(bytes.fromhex(txn))
+        return outid
 
     def sumKeys(self, ka: bytes, kb: bytes) -> bytes:
         # (ka + kb) mod r
