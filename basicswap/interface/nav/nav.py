@@ -8,6 +8,7 @@
 from basicswap.interface.btc.btc import (
     BTCInterface,
 )
+from basicswap.interface.base import Curves
 from basicswap.chainparams import Coins
 from basicswap.db import Concepts, SwapTx
 from typing import Optional, Any, TypedDict
@@ -25,6 +26,19 @@ from basicswap.util import DeserialiseNum, TemporaryError, b2i, ensure
 from basicswap.util.address import decodeWif
 from basicswap.util.crypto import sha256
 from coincurve.keys import PrivateKey
+from coincurve.bls12_381 import (
+    GROUP_ORDER_INT as BLS_GROUP_ORDER,
+    bls12_381_add,
+    bls12_381_get_pubkey,
+    bls12_381_scalar_add,
+    get_valid_secret as bls_get_valid_secret,
+)
+from coincurve.dleag_bls import (
+    bls_dleag_proof_len,
+    bls_dleag_prove,
+    bls_dleag_verify,
+    verify_bls_point,
+)
 import datetime as dt
 import basicswap.protocols.atomic_swap_1 as atomic_swap_1
 
@@ -43,6 +57,14 @@ class NAVInterface(BTCInterface):
     @staticmethod
     def coin_type() -> Coins:  # type: ignore[override]
         return Coins.NAV
+
+    @staticmethod
+    def curve_type():
+        return Curves.bls12_381
+
+    @staticmethod
+    def nbK() -> int:  # No. of bytes requires to encode a public key
+        return 48
 
     def acceptNavInitiate(
         self, bid_id, bid, offer, script, secret_hash, lock_value, bid_date, cursor
@@ -762,6 +784,10 @@ class NAVInterface(BTCInterface):
         )
         return address
 
+    def getNewRandomKey(self) -> bytes:
+        # In [2^16, 2^252), the range bls_dleag_prove accepts; big endian
+        return bls_get_valid_secret()
+
     def getPrevOutInfoFromChain(self, secret_hash: bytes) -> PrevOutInfo:
         # Find the on-chain HTLC output by secret_hash via listblsctunspent (replacing
         # the off-chain tx_data_funded path). A NAV swap has only one NAV leg, so the
@@ -814,6 +840,10 @@ class NAVInterface(BTCInterface):
         proof_hex = result["proof"]
         return ("blsct_balance_proof", proof_hex, [])
 
+    def getPubkey(self, privkey: bytes) -> bytes:
+        # 48-byte compressed G1 point, privkey·G1
+        return bls12_381_get_pubkey(privkey)
+
     def getSeedHash(self, seed: bytes) -> bytes:
         return seed
 
@@ -861,6 +891,26 @@ class NAVInterface(BTCInterface):
         `getWalletKeyBLS(c, 1)` as the seed.
         """
         return self.rpc("getblsctseed")
+
+    def grindForBLSKey(self, evkey, key_path_base) -> bytes:
+        # As grindForEd25519Key: keys in [2^16, 2^252) are valid on both curves and DLEAG-provable
+        nonce = 1
+        while True:
+            key_path = key_path_base + "/{}".format(nonce)
+            extkey = self._sc.callcoinrpc(
+                Coins.PART, "extkey", ["info", evkey, key_path]
+            )["key_info"]["result"]
+            privkey = decodeWif(
+                self._sc.callcoinrpc(Coins.PART, "extkey", ["info", extkey])[
+                    "key_info"
+                ]["privkey"]
+            )
+            i = b2i(privkey)
+            if i >= 2**16 and i < 2**252:
+                return privkey
+            nonce += 1
+            if nonce > 1000:
+                raise ValueError("grindForBLSKey failed")
 
     def handleSwapParticipating(self, bid_id, bid, coin_from, coin_to) -> bool:
         # NAV HTLC outputs have no visible address; isHTLCTxnSpent polls via listblsctunspent.
@@ -1146,6 +1196,9 @@ class NAVInterface(BTCInterface):
             or "'code': 25" in err_str
         )
 
+    def lengthDLEAG(self) -> int:
+        return bls_dleag_proof_len()
+
     def _listBlsctUnspent(self) -> list:
         return self.rpc_wallet("listblsctunspent", [0])
 
@@ -1195,6 +1248,11 @@ class NAVInterface(BTCInterface):
             self._sc.createAction(delay, ActionTypes.REDEEM_ITX, bid_id)
         self._sc.saveBid(bid_id, bid)
 
+    def proveDLEAG(self, key: bytes) -> bytes:
+        # key must be in [2^16, 2^252)
+        privkey = PrivateKey(key)
+        return bls_dleag_prove(privkey)
+
     def publishPtx(self, bid_id, bid, txn) -> None:
         txid = self.publishTx(bytes.fromhex(txn))
         self._sc.log.debug(
@@ -1235,6 +1293,13 @@ class NAVInterface(BTCInterface):
     def signBlsct(self, txn):
         signed_txn = self.rpc("signblsctrawtransaction", [txn])
         return signed_txn
+
+    def sumKeys(self, ka: bytes, kb: bytes) -> bytes:
+        # (ka + kb) mod r
+        return bls12_381_scalar_add(ka, kb)
+
+    def sumPubkeys(self, Ka: bytes, Kb: bytes) -> bytes:
+        return bls12_381_add(Ka, Kb)
 
     def tryToGetNavPtxInfoFromChain(self, bid, participate_txid):
         # Offerer detects the bidder's NAV PTX. It has no PTX script, so take the
@@ -1311,6 +1376,13 @@ class NAVInterface(BTCInterface):
             save_bid = True
         return save_bid
 
+    def verifyDLEAG(self, dleag_bytes: bytes) -> bool:
+        return bls_dleag_verify(dleag_bytes)
+
+    def verifyKey(self, k: bytes) -> bool:
+        i = b2i(k)
+        return i < BLS_GROUP_ORDER and i > 0
+
     def verifyProofOfFunds(self, address, signature, utxos, extra_commit_bytes):
         additional_commitment = extra_commit_bytes.hex()
         result = self.rpc("verifyblsctbalanceproof", [signature, additional_commitment])
@@ -1318,6 +1390,10 @@ class NAVInterface(BTCInterface):
             raise ValueError("BLSCT balance proof invalid")
         min_amount_btc = result["min_amount"]
         return int(round(min_amount_btc * 100_000_000))
+
+    def verifyPubkey(self, pubkey_bytes: bytes) -> bool:
+        # Canonical encoding, on the curve, in the prime-order subgroup, not infinity
+        return verify_bls_point(pubkey_bytes)
 
     def verifyRawTransaction(self, txn, prevouts):
         # BLSCT (Navio) transactions can't be validated through the standard

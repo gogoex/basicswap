@@ -4068,12 +4068,14 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
                 raise ValueError(
                     f"NAV requires a secret-hash HTLC counterpart: {coin_from.name} -> {coin_to.name}"
                 )
-            return
-        else:
-            if Coins.NAV in (coin_from, coin_to):
+            strict_swap_type: bool = self.settings.get(
+                "strict_swap_type", False if self.chain == "regtest" else True
+            )
+            if strict_swap_type and other_coin not in self.coins_without_segwit:
                 raise ValueError(
-                    f"NAV coin pair must use the Secret Hash (BLSCT) swap type: {coin_from.name} -> {coin_to.name}"
+                    f"Coin pair should use adaptor sig swap type: {coin_from.name} -> {coin_to.name}"
                 )
+            return
 
         if swap_type == SwapTypes.XMR_SWAP:
             reverse_bid: bool = self.is_reverse_ads_bid(coin_from, coin_to)
@@ -5261,6 +5263,8 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             int(coin_from), int(coin_to), days, secs, contract_count, key_no
         )
 
+        if self.ci(coin_to).curve_type() == Curves.bls12_381:
+            return self.ci(coin_to).grindForBLSKey(evkey, key_path_base)
         if not for_ed25519:
             extkey = self.callcoinrpc(
                 Coins.PART, "extkey", ["info", evkey, key_path_base]
@@ -7038,7 +7042,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
         bid_msg_ids = {}
         if xmr_swap.bid_id is None:
             xmr_swap.bid_id = bid_id
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             self.sendXmrSplitMessages(
                 XmrSplitMsgTypes.BID,
                 bid.bid_addr,
@@ -7480,7 +7484,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
 
             if "kbsf_dleag" in extra_options:
                 xmr_swap.kbsf_dleag = extra_options["kbsf_dleag"]
-            elif ci_to.curve_type() == Curves.ed25519:
+            elif ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
                 xmr_swap.kbsf_dleag = ci_to.proveDLEAG(kbsf)
             elif ci_to.curve_type() == Curves.secp256k1:
                 xmr_swap.kbsf_dleag = ci_to.signKeyProof(
@@ -7489,7 +7493,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             else:
                 raise ValueError("Unknown curve")
 
-            if ci_to.curve_type() == Curves.ed25519:
+            if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
                 ensure(
                     ci_to.verifyDLEAG(xmr_swap.kbsf_dleag), "kbsf invalid DLEAG proof"
                 )
@@ -7872,7 +7876,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
                 **refundExtraArgs,
             )
 
-            if ci_to.curve_type() == Curves.ed25519:
+            if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
                 xmr_swap.kbsl_dleag = ci_to.proveDLEAG(kbsl)
             elif ci_to.curve_type() == Curves.secp256k1:
                 xmr_swap.kbsl_dleag = ci_to.signKeyProof(
@@ -7915,7 +7919,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
         msg_buf.bid_msg_id = bid_id
         msg_buf.pkal = xmr_swap.pkal
         msg_buf.kbvl = xmr_swap.vkbvl
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             dleag_split_size_init, _ = xmr_swap.getMsgSplitInfo()
             msg_buf.kbsl_dleag = xmr_swap.kbsl_dleag[:dleag_split_size_init]
         else:
@@ -7949,7 +7953,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             payload_version=offer.smsg_payload_version,
         )
 
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             self.sendXmrSplitMessages(
                 XmrSplitMsgTypes.BID_ACCEPT,
                 addr_from,
@@ -8147,7 +8151,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             payload_version=offer.smsg_payload_version,
         )
 
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             self.sendXmrSplitMessages(
                 XmrSplitMsgTypes.BID,
                 addr_from,
@@ -12342,7 +12346,6 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
         now: int = self.getTime()
         ttl_xmr_split_messages = 60 * 60
         bid_cursor = None
-        dleag_proof_len: int = 48893  # coincurve.dleag.dleag_proof_len()
         try:
             cursor = self.openDB()
             bid_cursor = self.getNewDBCursor()
@@ -12358,13 +12361,23 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             )
             for bid in q_bids:
                 q = cursor.execute(
-                    "SELECT addr_from, swap_type FROM offers WHERE offer_id = :offer_id",
+                    "SELECT addr_from, swap_type, coin_from, coin_to FROM offers WHERE offer_id = :offer_id",
                     {
                         "offer_id": bid.offer_id,
                     },
                 ).fetchone()
                 offer_addr_from: str = q[0]
                 is_evm_swap: bool = q[1] == SwapTypes.EVM_XMR_SWAP
+                coin_from, coin_to = Coins(q[2]), Coins(q[3])
+                dleag_proof_len: int = 48893  # coincurve.dleag.dleag_proof_len()
+                if not is_evm_swap:
+                    ci_to = self.ci(
+                        coin_from
+                        if self.is_reverse_ads_bid(coin_from, coin_to)
+                        else coin_to
+                    )
+                    if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
+                        dleag_proof_len = ci_to.lengthDLEAG()
 
                 if is_evm_swap:
                     q = cursor.execute(
@@ -13422,7 +13435,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             addr_expect_from = bid.bid_addr
             addr_expect_to = offer.addr_from
 
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             if len(xmr_swap.kbsf_dleag) < ci_to.lengthDLEAG():
                 xmr_swap.kbsf_dleag += self.splitDleag(
                     cursor,
@@ -13440,7 +13453,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             xmr_swap.pkasf = xmr_swap.kbsf_dleag[0:33]
             if not ci_from.verifyPubkey(xmr_swap.pkasf):
                 raise ValueError("Invalid coin a pubkey.")
-            xmr_swap.pkbsf = xmr_swap.kbsf_dleag[33 : 33 + 32]
+            xmr_swap.pkbsf = xmr_swap.kbsf_dleag[33 : 33 + ci_to.nbK()]
             if not ci_to.verifyPubkey(xmr_swap.pkbsf):
                 raise ValueError("Invalid coin b pubkey.")
         elif ci_to.curve_type() == Curves.secp256k1:
@@ -13504,7 +13517,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
         addr_from: str = bid.bid_addr if reverse_bid else offer.addr_from
         addr_to: str = offer.addr_from if reverse_bid else bid.bid_addr
 
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             if len(xmr_swap.kbsl_dleag) < ci_to.lengthDLEAG():
                 xmr_swap.kbsl_dleag += self.splitDleag(
                     cursor,
@@ -13519,7 +13532,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
 
             # Extract pubkeys from MSG1F DLEAG
             xmr_swap.pkasl = xmr_swap.kbsl_dleag[0:33]
-            xmr_swap.pkbsl = xmr_swap.kbsl_dleag[33 : 33 + 32]
+            xmr_swap.pkbsl = xmr_swap.kbsl_dleag[33 : 33 + ci_to.nbK()]
         elif ci_to.curve_type() == Curves.secp256k1:
             if bid.protocol_version >= PROTOCOL_VERSION_KEY_PROOFS:
                 xmr_swap.pkasl = ci_to.verifyKeyProof(
@@ -13628,7 +13641,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             "Invalid destination address",
         )
 
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             ensure(len(bid_data.kbsf_dleag) <= 16000, "Invalid kbsf_dleag size")
 
         self.validateMessageNets(bid_data.message_nets)
@@ -13706,7 +13719,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
                 received_on_net,
                 cursor,
             )
-            if ci_to.curve_type() != Curves.ed25519:
+            if ci_to.curve_type() not in (Curves.ed25519, Curves.bls12_381):
                 self.receiveXmrBid(bid, cursor)
         finally:
             self.closeDB(cursor)
@@ -13950,7 +13963,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             finally:
                 self.closeDB(cursor)
 
-            if ci_to.curve_type() != Curves.ed25519:
+            if ci_to.curve_type() not in (Curves.ed25519, Curves.bls12_381):
                 try:
                     cursor = self.openDB()
                     self.receiveXmrBidAccept(bid, cursor)
@@ -16293,7 +16306,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             self.isValidSwapDest(ci_from, msg_data.dest_af),
             "Invalid destination address",
         )
-        if ci_to.curve_type() == Curves.ed25519:
+        if ci_to.curve_type() in (Curves.ed25519, Curves.bls12_381):
             ensure(len(msg_data.kbsf_dleag) <= 16000, "Invalid kbsf_dleag size")
 
         xmr_swap.dest_af = msg_data.dest_af
@@ -16327,7 +16340,7 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             self.saveBid(bid_id, bid, xmr_swap=xmr_swap, cursor=cursor)
             if not replacing:
                 self.notify(NT.BID_ACCEPTED, {"bid_id": bid_id.hex()}, cursor)
-            if ci_to.curve_type() != Curves.ed25519:
+            if ci_to.curve_type() not in (Curves.ed25519, Curves.bls12_381):
                 self.receiveXmrBid(bid, cursor)
         finally:
             self.closeDB(cursor)

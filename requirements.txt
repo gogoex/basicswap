@@ -4,8 +4,8 @@
 #
 #    pip-compile --generate-hashes --output-file=requirements.txt requirements.in
 #
-coincurve @ https://github.com/basicswap/coincurve/archive/refs/tags/basicswap_v0.6.zip \
-    --hash=sha256:e2b618e9041782b3cc6a7641090d9c3086fa8d50d563582a50d71680dad9e24b
+coincurve @ https://github.com/gogoex/coincurve/archive/refs/tags/basicswap_v0.6-navio1.zip \
+    --hash=sha256:420025f76b6db588b84cb50d78c9f7cd9230b2c0052b134485e808eda3c167e7
     # via -r requirements.in
 jinja2==3.1.6 \
     --hash=sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d \

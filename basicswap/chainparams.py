@@ -62,6 +62,7 @@ scriptless_coins = (
     Coins.PART_ANON,
     Coins.FIRO,
     Coins.DOGE,
+    Coins.NAV,
 )
 xmr_based_coins = (Coins.XMR, Coins.WOW)
 
