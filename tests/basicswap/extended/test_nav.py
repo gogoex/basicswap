@@ -36,6 +36,7 @@ from tests.basicswap.util.common import (
     wait_for_offer,
     waitForRPC,
 )
+from tests.basicswap.test_btc_xmr import TestFunctions
 from tests.basicswap.test_xmr import BaseTest, test_delay_event, callnoderpc
 from basicswap.bin.run import startDaemon
 from basicswap.contrib.rpcauth import generate_salt, password_to_hmac
@@ -357,8 +358,8 @@ def run_test_itx_refund(self, coin_from: Coins, coin_to: Coins):
     )
 
 
-class Test(BaseTest):
-    __test__ = True
+class NavTestSetup:
+    # NAV node setup shared by the secret-hash and adaptor-sig test classes
     test_coin = Coins.NAV
     nav_daemons = []
     nav_addr = None
@@ -450,6 +451,7 @@ class Test(BaseTest):
 
     @classmethod
     def prepareExtraCoins(cls):
+        super().prepareExtraCoins()
         if cls.restore_instance:
             cls.nav_addr = cls.getVoidNavAddress()
         else:
@@ -510,7 +512,7 @@ class Test(BaseTest):
     @classmethod
     def tearDownClass(cls):
         logging.info("Finalising Navio Test")
-        super(Test, cls).tearDownClass()
+        super().tearDownClass()
         stopDaemons(cls.nav_daemons)
         cls.nav_daemons.clear()
 
@@ -531,7 +533,7 @@ class Test(BaseTest):
 
     @classmethod
     def coins_loop(cls):
-        super(Test, cls).coins_loop()
+        super().coins_loop()
         callnoderpc(
             0,
             "generatetoblsctaddress",
@@ -546,6 +548,10 @@ class Test(BaseTest):
 
     def mineBlock(self, num_blocks: int = 1):
         self.callnoderpc("generatetoblsctaddress", [num_blocks, self.nav_addr])
+
+
+class Test(NavTestSetup, BaseTest):
+    __test__ = True
 
     def test_001_navio_wallet(self):
         logging.info("---------- Test navio wallet")
@@ -593,6 +599,62 @@ class Test(BaseTest):
         run_test_success_path_lock_type(
             self, Coins.NAV, Coins.PART, TxLockTypes.ABS_LOCK_TIME, 48 * 60 * 60
         )
+
+
+class TestAdaptor(NavTestSetup, TestFunctions):
+    __test__ = True
+    test_coin_from = Coins.BTC
+    test_coin_to = Coins.NAV
+
+    test_atomic = False
+    test_xmr = True
+
+    pause_chain = False
+
+    def test_01_a_full_swap(self):
+        self.do_test_01_full_swap(self.test_coin_from, self.test_coin_to)
+
+    def test_01_b_full_swap_reverse(self):
+        self.prepare_balance(self.test_coin_to, 100.0, 1800, 1801)
+        self.do_test_01_full_swap(self.test_coin_to, self.test_coin_from)
+
+    def test_01_c_full_swap_to_part(self):
+        self.do_test_01_full_swap(self.test_coin, Coins.PART)
+
+    def test_01_d_full_swap_from_part(self):
+        self.do_test_01_full_swap(Coins.PART, self.test_coin)
+
+    def test_02_a_leader_recover_a_lock_tx(self):
+        self.do_test_02_leader_recover_a_lock_tx(self.test_coin_from, self.test_coin_to)
+
+    def test_02_b_leader_recover_a_lock_tx_reverse(self):
+        self.prepare_balance(self.test_coin_to, 100.0, 1800, 1801)
+        self.do_test_02_leader_recover_a_lock_tx(self.test_coin_to, self.test_coin_from)
+
+    def test_03_a_follower_recover_a_lock_tx(self):
+        self.do_test_03_follower_recover_a_lock_tx(
+            self.test_coin_from, self.test_coin_to
+        )
+
+    def test_03_b_follower_recover_a_lock_tx_reverse(self):
+        self.prepare_balance(self.test_coin_to, 100.0, 1800, 1801)
+        self.do_test_03_follower_recover_a_lock_tx(
+            self.test_coin_to, self.test_coin_from
+        )
+
+    def test_04_a_follower_recover_b_lock_tx(self):
+        self.do_test_04_follower_recover_b_lock_tx(
+            self.test_coin_from, self.test_coin_to
+        )
+
+    def test_04_b_follower_recover_b_lock_tx_reverse(self):
+        self.prepare_balance(self.test_coin_to, 100.0, 1800, 1801)
+        self.do_test_04_follower_recover_b_lock_tx(
+            self.test_coin_to, self.test_coin_from
+        )
+
+    def test_05_self_bid(self):
+        self.do_test_05_self_bid(self.test_coin_from, self.test_coin_to)
 
 
 if __name__ == "__main__":

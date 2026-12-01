@@ -713,8 +713,9 @@ class NAVInterface(BTCInterface):
                 tweak_point = bytes.fromhex(d["tweak_point"])
                 if bls12_381_add(Kbs, tweak_point).hex() != out["spendingKey"]:
                     continue
+                # An outid only resolves on the funder's node; pass the tx itself
                 rec = self.rpc_wallet(
-                    "getblsctrecoverydatawithnonce", [out["hash"], d["nonce"]]
+                    "getblsctrecoverydatawithnonce", [tx["hex"], d["nonce"], out["n"]]
                 )
                 return {
                     "txid": out["hash"],  # the outid
