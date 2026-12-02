@@ -29,7 +29,6 @@ from basicswap.util.crypto import sha256
 from coincurve.keys import PrivateKey
 from coincurve.bls12_381 import (
     GROUP_ORDER_INT as BLS_GROUP_ORDER,
-    INFINITY as BLS_INFINITY,
     bls12_381_add,
     bls12_381_get_pubkey,
     bls12_381_scalar_add,
@@ -44,7 +43,6 @@ from coincurve.dleag_bls import (
 import datetime as dt
 import basicswap.protocols.atomic_swap_1 as atomic_swap_1
 
-BLS_INFINITY_HEX = BLS_INFINITY.hex()
 BLSCT_MIN_FEE_RATE = 125_000  # navoshi per kB
 
 
@@ -669,64 +667,38 @@ class NAVInterface(BTCInterface):
         return int.from_bytes(locktime_bytes, byteorder="little")
 
     def _findBLockOutput(self, kbv: bytes, Kbs: bytes, restore_height: int):
-        # naviod can't watch an external (view, spend) destination yet, so scan
-        # blocks; scan progress and the found output are kept per lock
-        scans = self.__dict__.setdefault("_b_lock_scans", {})
-        scan = scans.setdefault(
-            (kbv, Kbs), {"next_height": restore_height, "found": None}
-        )
-        found = scan["found"]
-        if found is not None and (
-            found["height"] > self.getChainHeight()
-            or self.rpc("getblockhash", [found["height"]]) != found["block_hash"]
-        ):
-            self._log.warning(
-                f"Coin B lock {found['txid']} block reorganised, rescanning"
-            )
-            scan["next_height"] = max(restore_height, found["height"] - 1)
-            found = scan["found"] = None
-        if found is None:
-            tip = self.getChainHeight()
-            for height in range(max(restore_height, scan["next_height"]), tip + 1):
-                found = self._findBLockOutputInBlock(kbv, Kbs, height)
-                if found is not None:
-                    scan["found"] = found
-                    break
-            else:
-                scan["next_height"] = tip  # rescan the tip, it may be replaced
-        return found
-
-    def _findBLockOutputInBlock(self, kbv: bytes, Kbs: bytes, height: int):
-        # The lock is an output whose one-time key is Kbs + H(kbv·R)·G1, R being
-        # its ephemeral key; the view tag filters before the key is compared
-        block_hash = self.rpc("getblockhash", [height])
-        block = self.rpc("getblock", [block_hash, 1])  # verbosity 2 crashes naviod
-        for txid in block["tx"]:
-            tx = self.rpc("getrawtransaction", [txid, True, block_hash])
-            for out in tx["vout"]:
-                ephemeral_key = out.get("ephemeralKey", "")
-                if ephemeral_key in ("", BLS_INFINITY_HEX):  # fee and data outputs
-                    continue
-                d = self.rpc("deriveblsctonetimekey", [kbv.hex(), ephemeral_key])
-                if d["view_tag"] != out.get("viewTag"):
-                    continue
-                tweak_point = bytes.fromhex(d["tweak_point"])
-                if bls12_381_add(Kbs, tweak_point).hex() != out["spendingKey"]:
-                    continue
-                # An outid only resolves on the funder's node; pass the tx itself
-                rec = self.rpc_wallet(
-                    "getblsctrecoverydatawithnonce", [tx["hex"], d["nonce"], out["n"]]
+        # The wallet watches the lock destination (view key, spend point) and
+        # recovers the amount and gamma, in the mempool and in blocks
+        addr = self.encodeSharedAddress(self.getPubkey(kbv), Kbs)
+        watched = self.__dict__.setdefault("_b_lock_watched", set())
+        if addr not in watched:
+            start_height = min(restore_height, self.getChainHeight())
+            try:
+                self.rpc_wallet(
+                    "importblsctdestination",
+                    [kbv.hex(), Kbs.hex(), "", True, start_height],
                 )
-                return {
-                    "txid": out["hash"],  # the outid
-                    "amount": rec["outputs"][0]["amount_navoshi"],
-                    "height": height,
-                    "index": out["n"],
-                    "block_hash": block_hash,
-                    "ephemeral_key": ephemeral_key,
-                    "gamma": rec["outputs"][0]["gamma"],
-                }
-        return None
+            except Exception as e:
+                if "currently rescanning" in str(e):
+                    raise TemporaryError(str(e))
+                raise
+            watched.add(addr)
+        utxos = self.rpc_wallet(
+            "listblsctunspent", [0, 9999999, [addr], {"include_unsafe": True}]
+        )
+        if len(utxos) < 1:
+            return None
+        u = utxos[0]
+        confirmations: int = u["confirmations"]
+        return {
+            "txid": u["outid"],
+            "amount": self.make_int(u["amount"]),
+            "height": (
+                self.getChainHeight() - confirmations + 1 if confirmations > 0 else 0
+            ),
+            "ephemeral_key": u["ephemeralKey"],
+            "gamma": u["gamma"],
+        }
 
     def findConfirmedTxnByHash(self, outid: str):
         # outid comes from getTxid, BLSCT txids change when the node aggregates txns
@@ -761,7 +733,7 @@ class NAVInterface(BTCInterface):
                 f"Incorrect amount detected for coin b lock txn: {found['txid']}"
             )
             return -1
-        return {k: found[k] for k in ("txid", "amount", "height", "index")}
+        return {k: found[k] for k in ("txid", "amount", "height")}
 
     def fundBLockTx(
         self,
@@ -1538,6 +1510,16 @@ class NAVInterface(BTCInterface):
                 script=self.createFakeNonNavHTLCScript(secret_hash, found["lock_val"]),
             )
         return found
+
+    def unwatchBLock(self, kbv: bytes, Kbs: bytes) -> None:
+        # Stop the wallet watching a finished swap's lock destination; each
+        # watched destination costs a scalar multiplication per output
+        addr = self.encodeSharedAddress(self.getPubkey(kbv), Kbs)
+        try:
+            self.rpc_wallet("removeblsctdestination", [addr])
+        except Exception as e:
+            self._log.debug(f"removeblsctdestination {addr}: {e}")
+        self.__dict__.setdefault("_b_lock_watched", set()).discard(addr)
 
     def updatePtxOutidAndState(self, bid, coin_to, found) -> bool:
         save_bid = False

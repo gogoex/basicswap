@@ -3900,9 +3900,10 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
             # Unlock locked inputs (TODO)
             if offer.swap_type == SwapTypes.XMR_SWAP:
                 ci_leader = self.ci(offer.coin_to if reverse_bid else offer.coin_from)
+                ci_follower = self.ci(offer.coin_from if reverse_bid else offer.coin_to)
                 we_are_leader: bool = bid.was_sent if reverse_bid else bid.was_received
                 rows = use_cursor.execute(
-                    "SELECT a_lock_tx FROM xmr_swaps WHERE bid_id = :bid_id",
+                    "SELECT a_lock_tx, vkbv, pkbs FROM xmr_swaps WHERE bid_id = :bid_id",
                     {"bid_id": bid.bid_id},
                 ).fetchall()
                 if we_are_leader and len(rows) > 0:
@@ -3911,6 +3912,13 @@ class BasicSwap(BaseApp, BSXNetwork, Onion, UIApp):
                         ci_leader.unlockInputs(xmr_swap_a_lock_tx, cursor=use_cursor)
                     except Exception as e:
                         self.log.warning(f"unlockInputs failed {e}")
+                if (
+                    hasattr(ci_follower, "unwatchBLock")
+                    and len(rows) > 0
+                    and rows[0][1]
+                    and rows[0][2]
+                ):
+                    ci_follower.unwatchBLock(rows[0][1], rows[0][2])
 
                 # Check prefunded txns
                 # The prefunded itx should already be unlocked above (a_lock_tx), repeat to catch edge cases
