@@ -1361,14 +1361,14 @@ class NAVInterface(BTCInterface):
         output_amount: int,
         feerate: int,
         unlock_time: int = 0,
-    ) -> bytes:
+    ) -> tuple[bytes, int | None]:
         Kbv = self.getPubkey(kbv)
         lock_addr = self.encodeSharedAddress(Kbv, Kbs)
         # Returns the outid of the lock output, which survives BLSCT aggregation
         outid = self.rpc_wallet(
             "sendtoblsctaddress", [lock_addr, self.format_amount(output_amount)]
         )
-        return bytes.fromhex(outid)
+        return bytes.fromhex(outid), None
 
     def publishPtx(self, bid_id, bid, txn) -> None:
         txid = self.publishTx(bytes.fromhex(txn))
